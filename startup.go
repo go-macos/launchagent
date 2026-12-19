@@ -95,6 +95,10 @@ func plistName(label string) string { return label + ".plist" }
 // problem, provided the program can find out. Everywhere else, and whenever
 // SMAppService refuses, it writes the plist [Install] writes.
 //
+// Through SMAppService only the label is used: the plist shipped in the bundle
+// decides everything else, so ThrottleInterval, Environment and the other
+// fields of Spec have no effect there (they are still validated).
+//
 // A refusal is reported in [Registration.Fallback] rather than returned as an
 // error. The commonest one is a bundle that does not ship
 // Contents/Library/LaunchAgents/LABEL.plist — a real defect, but not a reason
@@ -106,6 +110,12 @@ func plistName(label string) string { return label + ".plist" }
 // person ends up with a feature that silently does nothing.
 func Enable(s Spec) (Registration, error) {
 	if err := checkLabel(s.Label); err != nil {
+		return Registration{}, err
+	}
+	// Refused on both paths alike: a Spec that Install would refuse must not
+	// succeed just because a bundle is present. (Program may be empty here:
+	// inside a bundle the shipped plist names it.)
+	if err := s.validate(); err != nil {
 		return Registration{}, err
 	}
 	name := plistName(s.Label)

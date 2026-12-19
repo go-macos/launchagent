@@ -8,10 +8,13 @@ import (
 	"encoding/xml"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/go-macos/servicemanagement"
 )
 
 // parseDict reads the top-level <dict> of a plist with encoding/xml: keys map
@@ -147,8 +150,7 @@ func TestThrottleAndEnvironmentRoundTrip(t *testing.T) {
 	got, _ := m["EnvironmentVariables"].(map[string]any)
 	want := map[string]any{}
 	for k, v := range env {
-		// An XML parser folds a raw CR; escapeText keeps it as &#13;, and
-		// encoding/xml still folds CRLF only when raw, so it must survive.
+		// A raw CR would be folded by a parser; escape keeps it as &#13;.
 		want[k] = v
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -168,6 +170,14 @@ func TestExtrasAreValidated(t *testing.T) {
 	add("control in value", func(s *Spec) { s.Environment = map[string]string{"A": "v\x01"} })
 	add("U+FFFE in value", func(s *Spec) { s.Environment = map[string]string{"A": "v\ufffe"} })
 	add("bad UTF-8 value", func(s *Spec) { s.Environment = map[string]string{"A": "v\xff"} })
+	add("leading BOM in value", func(s *Spec) { s.Environment = map[string]string{"A": "\ufeffv"} })
+	add("leading BOM in name", func(s *Spec) { s.Environment = map[string]string{"\ufeffA": "v"} })
+	add("bad UTF-8 in Program", func(s *Spec) { s.Program = "/bin/\xff" })
+	add("bad UTF-8 in Args", func(s *Spec) { s.Args = []string{"ok", "a\xffb"} })
+	add("NUL in WorkingDir", func(s *Spec) { s.WorkingDir = "/a\x00" })
+	add("control in StdoutPath", func(s *Spec) { s.StdoutPath = "/a\x01" })
+	add("control in StderrPath", func(s *Spec) { s.StderrPath = "/a\x02" })
+	add("control in Label", func(s *Spec) { s.Label = "io.example\x03" })
 	add("control in name", func(s *Spec) { s.Environment = map[string]string{"A\x1b": "v"} })
 	for name, s := range bad {
 		home := ownHome(t)
@@ -212,6 +222,110 @@ func TestPlutilAcceptsTheOutput(t *testing.T) {
 	for _, want := range []string{`"ThrottleInterval":30`, `"PATH":"\/usr\/bin"`, `"X":"a & <b>\r\n"`} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("plutil sees %s, missing %s", out, want)
+		}
+	}
+}
+
+// TestRefusalNamesTheField: the caller must learn which string was at fault.
+func TestRefusalNamesTheField(t *testing.T) {
+	ownHome(t)
+	for field, s := range map[string]Spec{
+		"Program":    {Label: "l", Program: "/b\x00"},
+		"Args[1]":    {Label: "l", Program: "/b", Args: []string{"a", "b\xff"}},
+		"WorkingDir": {Label: "l", Program: "/b", WorkingDir: "\x01"},
+		"StdoutPath": {Label: "l", Program: "/b", StdoutPath: "\x01"},
+		"StderrPath": {Label: "l", Program: "/b", StderrPath: "\x01"},
+		"Label":      {Label: "l\x01", Program: "/b"},
+	} {
+		if _, err := Install(s); err == nil || !strings.Contains(err.Error(), field) {
+			t.Errorf("%s: err = %v", field, err)
+		}
+	}
+}
+
+// TestCRIsEscapedInEveryField: a raw CR would be folded to LF by a parser.
+func TestCRIsEscapedInEveryField(t *testing.T) {
+	out := Spec{Label: "l", Program: "/a\rb", Args: []string{"c\rd"}, WorkingDir: "w\r", StdoutPath: "o\r", StderrPath: "e\r"}.plist()
+	if strings.Contains(out, "\r") {
+		t.Errorf("raw CR in the plist:\n%q", out)
+	}
+	m := parseDict(t, out)
+	if m["WorkingDirectory"] != "w\r" || m["StandardOutPath"] != "o\r" || m["StandardErrorPath"] != "e\r" {
+		t.Errorf("round trip: %v", m)
+	}
+	if args := m["ProgramArguments"].([]string); args[0] != "/a\rb" || args[1] != "c\rd" {
+		t.Errorf("args: %q", args)
+	}
+}
+
+// TestEnableValidatesInABundle: the same Spec is refused on both paths.
+func TestEnableValidatesInABundle(t *testing.T) {
+	m := inBundle(servicemanagement.Enabled).install(t)
+	ownHome(t)
+	for _, s := range []Spec{
+		{Label: "io.example.godl", ThrottleInterval: -1},
+		{Label: "io.example.godl", Environment: map[string]string{"": "v"}},
+	} {
+		if reg, err := Enable(s); err == nil || reg.Enabled {
+			t.Errorf("Enable(%+v) = %+v, %v", s, reg, err)
+		}
+	}
+	if len(m.calls) != 0 {
+		t.Errorf("SMAppService was called: %v", m.calls)
+	}
+}
+
+func TestWriteIsAtomic(t *testing.T) {
+	home := ownHome(t)
+	s := Spec{Label: "io.example.at", Program: "/bin/a"}
+	p, err := Install(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(p)
+
+	// An older file with a loose mode, reached through a symlink: the new
+	// file replaces the link and has mode 0644; the old target is untouched.
+	target := filepath.Join(home, "elsewhere.plist")
+	if err := os.WriteFile(target, []byte("old"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(s); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.Mode().Perm() != 0o644 {
+		t.Errorf("after install: %v, %v", fi, err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "old" {
+		t.Errorf("the symlink target was overwritten: %q", b)
+	}
+
+	// A failure leaves no temporary file and the previous agent intact: the
+	// target is a directory, so the rename fails.
+	bad := filepath.Join(dir, "io.example.dir.plist")
+	if err := os.Mkdir(bad, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bad, "keep"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(bad, []byte("x"), 0o644); err == nil {
+		t.Fatal("renamed over a directory")
+	}
+	// ...and a directory that cannot hold a temporary file at all.
+	if err := writeAtomic(filepath.Join(dir, "no", "such", "x.plist"), nil, 0o644); err == nil {
+		t.Fatal("wrote into a missing directory")
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Errorf("temporary file left behind: %s", e.Name())
 		}
 	}
 }

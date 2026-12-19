@@ -67,12 +67,15 @@ type Spec struct {
 	// ThrottleInterval is the least number of seconds launchd leaves between
 	// two starts of the program (launchd.plist(5): default 10). Zero leaves
 	// the key out, so launchd's default applies; a negative value is refused.
+	// Ignored (but validated) when [Enable] registers through SMAppService.
 	ThrottleInterval int
 	// Environment is added to the program's environment (the plist's
 	// EnvironmentVariables, a dictionary of strings). Written in name order.
 	// The plist is a readable file: put no secret here, name a file that
 	// holds it instead. A name that is empty or holds "=" or NUL, and a name
-	// or value XML cannot represent, are refused.
+	// or value XML cannot represent (or that starts with U+FEFF, which the
+	// system's reader drops), are refused. Ignored (but validated) when
+	// [Enable] registers through SMAppService.
 	Environment map[string]string
 }
 
@@ -81,7 +84,7 @@ type Spec struct {
 var (
 	homeDir   = os.UserHomeDir
 	mkdirAll  = os.MkdirAll
-	writeFile = os.WriteFile
+	writeFile = writeAtomic
 	remove    = os.Remove
 	stat      = os.Stat
 )
@@ -134,7 +137,7 @@ func Install(s Spec) (string, error) {
 	if s.Program == "" {
 		return "", errors.New("launchagent: an agent with nothing to run")
 	}
-	if err := s.checkExtras(); err != nil {
+	if err := s.validate(); err != nil {
 		return "", err
 	}
 	path, err := Path(s.Label)
@@ -148,6 +151,39 @@ func Install(s Spec) (string, error) {
 		return "", fmt.Errorf("launchagent: write %s: %w", path, err)
 	}
 	return path, nil
+}
+
+// writeAtomic puts data at path through a temporary file in the same directory:
+// written, given mode perm explicitly (whatever the umask), synced, then renamed
+// over the target, so a full disk or a crash leaves the previous agent intact.
+// The temporary file is removed on every failure. The rename replaces a symlink
+// at path rather than following it, and the new file gets perm even if an older
+// one had another mode.
+func writeAtomic(path string, data []byte, perm os.FileMode) (err error) {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+	steps := []func() error{
+		func() error { return f.Chmod(perm) },
+		func() error { _, err := f.Write(data); return err },
+		f.Sync,
+		f.Close,
+		func() error { return os.Rename(tmp, path) },
+	}
+	for _, step := range steps {
+		if err = step(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Remove takes the agent away. An agent that is not there is not an error:
@@ -218,7 +254,7 @@ func (s Spec) plist() string {
 		sort.Strings(names)
 		b.WriteString("\t<key>EnvironmentVariables</key>\n\t<dict>\n")
 		for _, k := range names {
-			fmt.Fprintf(&b, "\t\t<key>%s</key>\n\t\t<string>%s</string>\n", escapeText(k), escapeText(s.Environment[k]))
+			fmt.Fprintf(&b, "\t\t<key>%s</key>\n\t\t<string>%s</string>\n", escape(k), escape(s.Environment[k]))
 		}
 		b.WriteString("\t</dict>\n")
 	}
@@ -226,10 +262,23 @@ func (s Spec) plist() string {
 	return b.String()
 }
 
-// checkExtras refuses ThrottleInterval and Environment values that would write
-// a plist launchd ignores or rejects. launchd.plist(5): ThrottleInterval is an
-// integer of seconds, and EnvironmentVariables a dictionary of strings.
-func (s Spec) checkExtras() error {
+// validate refuses a Spec that would write a plist launchd ignores or
+// rejects: every string that reaches the file must be text XML 1.0 can carry,
+// and the new fields must be what launchd.plist(5) says they are (an integer
+// of seconds, a dictionary of strings). It names the field at fault.
+func (s Spec) validate() error {
+	fields := []struct{ name, v string }{
+		{"Label", s.Label}, {"Program", s.Program}, {"WorkingDir", s.WorkingDir},
+		{"StdoutPath", s.StdoutPath}, {"StderrPath", s.StderrPath},
+	}
+	for i, a := range s.Args {
+		fields = append(fields, struct{ name, v string }{fmt.Sprintf("Args[%d]", i), a})
+	}
+	for _, f := range fields {
+		if !xmlText(f.v) {
+			return fmt.Errorf("launchagent: %s cannot be written in XML", f.name)
+		}
+	}
 	if s.ThrottleInterval < 0 {
 		return fmt.Errorf("launchagent: ThrottleInterval %d is negative", s.ThrottleInterval)
 	}
@@ -252,7 +301,9 @@ func (s Spec) checkExtras() error {
 // characters its Char production allows (no NUL or other C0 controls but tab,
 // LF, CR; no U+FFFE or U+FFFF).
 func xmlText(s string) bool {
-	if !utf8.ValidString(s) {
+	// A leading U+FEFF is legal XML text but the system's reader drops it, so
+	// the value would not read back as written.
+	if !utf8.ValidString(s) || strings.HasPrefix(s, "\uFEFF") {
 		return false
 	}
 	for _, r := range s {
@@ -265,15 +316,11 @@ func xmlText(s string) bool {
 	return true
 }
 
-// escapeText is escape plus the carriage return, which an XML parser would
-// otherwise fold into a line feed.
-func escapeText(s string) string {
-	return strings.ReplaceAll(escape(s), "\r", "&#13;")
-}
-
 // escape keeps a path with an ampersand in it from ending the document early.
-// A plist is XML, and a file called "rock & roll" is a file somebody has.
+// A plist is XML, and a file called "rock & roll" is a file somebody has. A
+// carriage return is written as a character reference, which a parser would
+// otherwise fold into a line feed.
 func escape(s string) string {
-	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\r", "&#13;")
 	return r.Replace(s)
 }
