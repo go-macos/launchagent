@@ -39,21 +39,22 @@ if reg.Advice != "" {
 `Enable` prefers `SMAppService` **when this process is inside a bundle**, and
 writes the plist otherwise. That is the whole rule.
 
-## The plist API is unchanged
+## The plist API keeps its signatures
 
-`Install`, `Remove`, `Installed`, `Path` and `Dir` still mean exactly what they
-meant: the plist, and nothing else. A caller that wants the file — and knows it
-wants the file — still gets it, with the same signatures and the same
-behaviour.
+`Install`, `Remove`, `Installed`, `Path` and `Dir` still mean the plist, and
+nothing else, with the same signatures. A caller that wants the file — and knows
+it wants the file — still gets it. `Install` now validates every string, writes
+atomically and honours `ThrottleInterval` and `Environment`; see the notes on
+the plist below for what changed.
 
 | | |
 |---|---|
 | `Enable(Spec) (Registration, error)` | register by whichever mechanism applies, and say which. |
 | `State(label) (Registration, error)` | what is actually set up, and how. |
 | `Disable(label) error` | remove it — **both** ways, see below. |
-| `Install(Spec) (string, error)` | write the plist. Unchanged. |
-| `Remove(label) error` / `Installed(label) (bool, error)` | the plist alone. Unchanged. |
-| `Path(label)` / `Dir()` | where the plist goes. Unchanged. |
+| `Install(Spec) (string, error)` | write the plist (validated, atomic, 0644). |
+| `Remove(label) error` / `Installed(label) (bool, error)` | the plist alone. |
+| `Path(label)` / `Dir()` | where the plist goes. |
 
 ## A refusal falls back, and says so
 
@@ -112,7 +113,9 @@ it is.
 - `ThrottleInterval` (seconds between two starts, `launchd.plist(5)` default 10)
   and `Environment` (the `EnvironmentVariables` dictionary of strings) are
   written only when set; zero values leave the file byte-identical to earlier
-  versions. A negative interval, an empty name, a name holding `=` or NUL, and a
+  versions, except that a carriage return in any string is now written as
+  `&#13;`. **The plist is a readable file: put no secret in `Environment`**, name
+  a file that holds it instead. A negative interval, an empty name, a name holding `=` or NUL, and a
   name or value XML 1.0 cannot carry (control characters, invalid UTF-8) are
   refused before anything is written, as is any other string that reaches the
   plist (`Label`, `Program`, `Args`, `WorkingDir`, the log paths) when XML cannot
@@ -124,9 +127,18 @@ it is.
 - The plist is written through a temporary file in the same directory (mode 0644
   set explicitly, synced, renamed), so a failed reinstall leaves the previous
   agent intact and no temporary file behind. The rename replaces a symlink at the
-  agent's path instead of following it.
-  **The plist is a readable file: put no secret in `Environment`**, name a file
-  that holds it instead.
+  agent's path instead of following it. The temporary name is up to 15
+  characters longer than the final one, so a label of 235 to 249 characters,
+  which a plain write accepted, may now fail to install (file names stop at 255);
+  keep labels to 234 characters or fewer.
+- The plist is written 0644 whatever the umask. A plist that is writable but sits
+  in a directory you cannot write to can therefore no longer be updated, since
+  the rename needs the directory.
+- Strings are checked against the XML 1.0 character rules: invalid UTF-8, NUL and
+  the other C0 control characters (all but tab, line feed and carriage return),
+  U+FFFE and U+FFFF are refused in `Args` like everywhere else, though `plutil`
+  read some of them back. Tab, line feed, DEL and U+0080 to U+009F are accepted,
+  and a carriage return is written as `&#13;`.
 - A plist is XML, so a path is escaped: `/opt/rock & roll/godl` is a path
   somebody has, and unescaped it ends the document early.
 - Removing an agent that is not there is not an error: asking for it to be gone
