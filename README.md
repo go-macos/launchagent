@@ -112,7 +112,9 @@ it is.
 - `ThrottleInterval` (seconds between two starts, `launchd.plist(5)` default 10)
   and `Environment` (the `EnvironmentVariables` dictionary of strings) are
   written only when set; zero values leave the file byte-identical to earlier
-  versions. A negative interval, an empty name, a name holding `=` or NUL, and a
+  versions, except that a carriage return in any string is now written as
+  `&#13;`. **The plist is a readable file: put no secret in `Environment`**, name
+  a file that holds it instead. A negative interval, an empty name, a name holding `=` or NUL, and a
   name or value XML 1.0 cannot carry (control characters, invalid UTF-8) are
   refused before anything is written, as is any other string that reaches the
   plist (`Label`, `Program`, `Args`, `WorkingDir`, the log paths) when XML cannot
@@ -124,9 +126,11 @@ it is.
 - The plist is written through a temporary file in the same directory (mode 0644
   set explicitly, synced, renamed), so a failed reinstall leaves the previous
   agent intact and no temporary file behind. The rename replaces a symlink at the
-  agent's path instead of following it.
-  **The plist is a readable file: put no secret in `Environment`**, name a file
-  that holds it instead.
+  agent's path instead of following it. The temporary name is up to 15
+  characters longer than the final one, so a label of 235 to 249 characters,
+  which a plain write accepted, no longer installs (file names stop at 255).
+  Likewise a control character, U+FFFE or U+FFFF in `Args` is refused: it never
+  made well-formed XML, though `plutil` read it back.
 - A plist is XML, so a path is escaped: `/opt/rock & roll/godl` is a path
   somebody has, and unescaped it ends the document early.
 - Removing an agent that is not there is not an error: asking for it to be gone
