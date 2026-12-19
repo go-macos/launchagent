@@ -109,6 +109,14 @@ it is.
 - Optional keys are written only when asked for. A plist naming a log nobody
   requested, or keeping alive a program meant to finish, is a service fighting
   its own author.
+- `ThrottleInterval` (seconds between two starts, `launchd.plist(5)` default 10)
+  and `Environment` (the `EnvironmentVariables` dictionary of strings) are
+  written only when set; zero values leave the file byte-identical to earlier
+  versions. A negative interval, an empty name, a name holding `=` or NUL, and a
+  name or value XML 1.0 cannot carry (control characters, invalid UTF-8) are
+  refused before anything is written. Variables are written in name order.
+  **The plist is a readable file: put no secret in `Environment`**, name a file
+  that holds it instead.
 - A plist is XML, so a path is escaped: `/opt/rock & roll/godl` is a path
   somebody has, and unescaped it ends the document early.
 - Removing an agent that is not there is not an error: asking for it to be gone

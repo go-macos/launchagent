@@ -37,7 +37,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Spec is the program to keep running.
@@ -62,6 +64,16 @@ type Spec struct {
 	// nowhere to write is a service nobody can diagnose.
 	StdoutPath string
 	StderrPath string
+	// ThrottleInterval is the least number of seconds launchd leaves between
+	// two starts of the program (launchd.plist(5): default 10). Zero leaves
+	// the key out, so launchd's default applies; a negative value is refused.
+	ThrottleInterval int
+	// Environment is added to the program's environment (the plist's
+	// EnvironmentVariables, a dictionary of strings). Written in name order.
+	// The plist is a readable file: put no secret here, name a file that
+	// holds it instead. A name that is empty or holds "=" or NUL, and a name
+	// or value XML cannot represent, are refused.
+	Environment map[string]string
 }
 
 // Seams: the failures below belong to a machine, not to a path, and none can
@@ -121,6 +133,9 @@ func Install(s Spec) (string, error) {
 	}
 	if s.Program == "" {
 		return "", errors.New("launchagent: an agent with nothing to run")
+	}
+	if err := s.checkExtras(); err != nil {
+		return "", err
 	}
 	path, err := Path(s.Label)
 	if err != nil {
@@ -192,8 +207,68 @@ func (s Spec) plist() string {
 	}
 	boolean("RunAtLoad", s.RunAtLoad)
 	boolean("KeepAlive", s.KeepAlive)
+	if s.ThrottleInterval > 0 {
+		fmt.Fprintf(&b, "\t<key>ThrottleInterval</key>\n\t<integer>%d</integer>\n", s.ThrottleInterval)
+	}
+	if len(s.Environment) > 0 {
+		names := make([]string, 0, len(s.Environment))
+		for k := range s.Environment {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		b.WriteString("\t<key>EnvironmentVariables</key>\n\t<dict>\n")
+		for _, k := range names {
+			fmt.Fprintf(&b, "\t\t<key>%s</key>\n\t\t<string>%s</string>\n", escapeText(k), escapeText(s.Environment[k]))
+		}
+		b.WriteString("\t</dict>\n")
+	}
 	b.WriteString("</dict>\n</plist>\n")
 	return b.String()
+}
+
+// checkExtras refuses ThrottleInterval and Environment values that would write
+// a plist launchd ignores or rejects. launchd.plist(5): ThrottleInterval is an
+// integer of seconds, and EnvironmentVariables a dictionary of strings.
+func (s Spec) checkExtras() error {
+	if s.ThrottleInterval < 0 {
+		return fmt.Errorf("launchagent: ThrottleInterval %d is negative", s.ThrottleInterval)
+	}
+	for k, v := range s.Environment {
+		switch {
+		case k == "":
+			return errors.New("launchagent: an environment variable with no name")
+		case strings.ContainsAny(k, "=\x00"):
+			return fmt.Errorf("launchagent: environment name %q holds = or NUL", k)
+		case !xmlText(k):
+			return fmt.Errorf("launchagent: environment name %q cannot be written in XML", k)
+		case !xmlText(v):
+			return fmt.Errorf("launchagent: the value of %s cannot be written in XML", k)
+		}
+	}
+	return nil
+}
+
+// xmlText reports whether XML 1.0 can carry s: valid UTF-8 and only the
+// characters its Char production allows (no NUL or other C0 controls but tab,
+// LF, CR; no U+FFFE or U+FFFF).
+func xmlText(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		ok := r == '\t' || r == '\n' || r == '\r' || (r >= 0x20 && r <= 0xD7FF) ||
+			(r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF)
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// escapeText is escape plus the carriage return, which an XML parser would
+// otherwise fold into a line feed.
+func escapeText(s string) string {
+	return strings.ReplaceAll(escape(s), "\r", "&#13;")
 }
 
 // escape keeps a path with an ampersand in it from ending the document early.
