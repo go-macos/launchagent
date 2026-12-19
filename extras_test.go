@@ -299,7 +299,13 @@ func TestWriteIsAtomic(t *testing.T) {
 	if _, err := Install(s); err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.Mode().Perm() != 0o644 {
+	// Windows keeps no Unix permission bits (the mode reads 0666), so the mode
+	// is asserted where it exists.
+	want := os.FileMode(0o644)
+	if runtime.GOOS == "windows" {
+		want = 0o666
+	}
+	if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.Mode().Perm() != want {
 		t.Errorf("after install: %v, %v", fi, err)
 	}
 	if b, _ := os.ReadFile(target); string(b) != "old" {
